@@ -1,7 +1,8 @@
 # Dua ReviewForge len GitHub Pages (chay lai bat ky luc nao de cap nhat ban moi).
 # Chay: powershell -ExecutionPolicy Bypass -File deploy-github.ps1
 param([string]$RepoName = 'reviewforge')
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
+$env:Path = 'C:\Program Files\Git\cmd;' + $env:Path
 $gh = 'C:\Program Files\GitHub CLI\gh.exe'
 $git = 'C:\Program Files\Git\cmd\git.exe'
 Set-Location (Split-Path -Parent $MyInvocation.MyCommand.Path)
