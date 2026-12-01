@@ -30,6 +30,27 @@
 <section id="t-settings" class="tab">
   <h2>Cài đặt</h2>
   <div class="grid2">
+    <label class="span2">Nhà cung cấp AI
+      <select id="s-provider">
+        <option value="gemini">Google Gemini — MIỄN PHÍ (free tier, có giới hạn lượt/ngày)</option>
+        <option value="claude">Anthropic Claude — trả phí theo token (chất lượng cao nhất)</option>
+      </select>
+    </label>
+  </div>
+  <div class="grid2" id="box-gemini">
+    <label>Gemini API key (miễn phí — lấy tại aistudio.google.com/apikey)
+      <input type="password" id="s-geminiKey" placeholder="AIza...">
+    </label>
+    <label>Model Gemini viết bài
+      <select id="s-geminiModel"><option value="gemini-flash-latest">gemini-flash-latest</option></select>
+    </label>
+    <label>Model Gemini cho việc hàng loạt
+      <select id="s-geminiBulkModel"><option value="gemini-flash-latest">gemini-flash-latest</option></select>
+    </label>
+    <div class="row" style="margin:18px 0 0"><button id="btn-gemini-models">Tải danh sách model Gemini</button><span class="status" id="gm-status"></span></div>
+    <p class="note span2">Free tier của Google giới hạn số lượt gọi mỗi phút và mỗi ngày. Khi hết lượt, app tự chờ rồi thử lại. Lưu ý: ở free tier, Google có thể dùng dữ liệu gửi lên để cải thiện sản phẩm, nên đừng gửi bản thảo hoặc dữ liệu chưa công bố nhạy cảm. Bật thanh toán (paid tier) thì không bị dùng dữ liệu.</p>
+  </div>
+  <div class="grid2" id="box-claude">
     <label>Claude API key (lưu trong trình duyệt của bạn)
       <input type="password" id="s-apiKey" placeholder="sk-ant-...">
     </label>
@@ -48,6 +69,10 @@
         <option value="claude-haiku-5-5">Claude Haiku 5.5 (rẻ nhất)</option>
       </select>
     </label>
+    <p class="note span2">Lưu ý: gói Claude Pro/Max trên claude.ai KHÔNG dùng được cho app này. Claude API tính phí riêng theo token tại console.anthropic.com.</p>
+  </div>
+  <h3>Cài đặt chung</h3>
+  <div class="grid2">
     <label>Ngôn ngữ bài báo
       <select id="s-lang">
         <option>English</option><option>Vietnamese</option>
@@ -73,10 +98,10 @@
       <input type="password" id="s-coreKey">
     </label>
   </div>
-  <p class="note">API key chỉ lưu trong <b>localStorage</b> của trình duyệt máy bạn và gửi thẳng tới api.anthropic.com. Không dùng máy công cộng. Lấy key tại <a href="https://console.anthropic.com" target="_blank">console.anthropic.com</a>.</p>
+  <p class="note">API key chỉ lưu trong <b>localStorage</b> của trình duyệt máy bạn và gửi thẳng tới Google (generativelanguage.googleapis.com) hoặc Anthropic (api.anthropic.com). Không dùng máy công cộng.</p>
   <div class="row">
     <button id="btn-save-settings" class="primary">Lưu cài đặt</button>
-    <button id="btn-test-api">Kiểm tra kết nối Claude</button>
+    <button id="btn-test-api">Kiểm tra kết nối AI</button>
     <span id="api-status"></span>
   </div>
   <h3>Dự án</h3>

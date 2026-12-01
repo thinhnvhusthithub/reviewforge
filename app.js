@@ -10,7 +10,7 @@ const PRICES = { 'claude-opus-5-5': [4, 20], 'claude-fable-5-2': [8, 40], 'claud
 const FALLBACK_OK = new Set(['claude-opus-5-5', 'claude-fable-5-2', 'claude-sonnet-5-5']);
 
 /* ---------------- STATE ---------------- */
-const DEFAULT_SETTINGS = { apiKey: '', model: 'claude-opus-5-5', bulkModel: 'claude-opus-5-5', lang: 'English', citeStyle: 'IEEE', email: '', openalexKey: '', s2Key: '', coreKey: '' };
+const DEFAULT_SETTINGS = { provider: 'gemini', geminiKey: '', geminiModel: 'gemini-flash-latest', geminiBulkModel: 'gemini-flash-latest', apiKey: '', model: 'claude-opus-5-5', bulkModel: 'claude-opus-5-5', lang: 'English', citeStyle: 'IEEE', email: '', openalexKey: '', s2Key: '', coreKey: '' };
 const newState = () => ({
   project: { topic: '', aspects: '', journal: '', reviewType: 'narrative/critical review', yearFrom: 2019, yearTo: 2026 },
   keywords: null, queries: '', results: [], library: [], userData: [],
@@ -64,10 +64,76 @@ function tally(model, u) {
   $('#usage').textContent = `Token: ${S.usage.tokens.toLocaleString()} · ~$${S.usage.cost.toFixed(2)}`;
   save();
 }
-/** Gọi Claude (streaming). system: string|blocks; content: string|blocks; format: JSON schema (structured output). */
-async function ask({ system, content, model, effort = 'high', maxTokens = 32000, schema = null, onText = null }) {
+/* ---------------- GOOGLE GEMINI (free tier) ---------------- */
+const GEM_LIMITS = {}; // model -> outputTokenLimit (từ danh sách model)
+async function loadGeminiModels() {
+  const key = S.settings.geminiKey; if (!key) throw new Error('Chưa nhập Gemini API key.');
+  const r = await fetch('https://generativelanguage.googleapis.com/v1beta/models?pageSize=200', { headers: { 'x-goog-api-key': key } });
+  if (!r.ok) throw new Error(geminiErr(r.status, await r.text()));
+  const j = await r.json();
+  const ms = (j.models || []).filter(m => (m.supportedGenerationMethods || []).includes('generateContent') && /gemini/i.test(m.name) && !/embedding|image|tts|audio|live/i.test(m.name));
+  ms.forEach(m => GEM_LIMITS[m.name.replace('models/', '')] = m.outputTokenLimit);
+  return ms.map(m => ({ id: m.name.replace('models/', ''), label: m.displayName || m.name }));
+}
+function geminiErr(status, body) {
+  let msg = ''; try { msg = JSON.parse(body).error.message; } catch { msg = String(body).slice(0, 200); }
+  if (status === 400 && /API key/i.test(msg)) return 'Gemini API key sai. Lấy lại tại aistudio.google.com/apikey.';
+  if (status === 403) return 'Gemini key không có quyền (403): ' + msg;
+  if (status === 429) return 'Hết lượt miễn phí của Gemini (429). Đợi vài phút hoặc sang ngày mai, hoặc chọn model Flash-Lite.';
+  if (status === 404) return 'Model Gemini không tồn tại (404). Bấm "Tải danh sách model Gemini" ở tab Cài đặt.';
+  return `Lỗi Gemini ${status}: ${msg}`;
+}
+async function askGemini({ system, content, bulk, maxTokens, schema, onText }) {
+  const key = S.settings.geminiKey; if (!key) throw new Error('Chưa nhập Gemini API key (tab 0. Cài đặt).');
+  const model = bulk ? S.settings.geminiBulkModel : S.settings.geminiModel;
+  const sys = typeof system === 'string' ? system : system.map(b => b.text).join('\n\n');
+  const blocks = typeof content === 'string' ? [{ type: 'text', text: content }] : content;
+  const parts = blocks.map(b => b.type === 'document' ? { inline_data: { mime_type: 'application/pdf', data: b.source.data } } : { text: b.text });
+  if (schema) parts.push({ text: 'Return ONLY valid JSON (no markdown fences, no comments) that matches this JSON Schema exactly:\n' + JSON.stringify(schema) });
+  const body = { systemInstruction: { parts: [{ text: sys }] }, contents: [{ role: 'user', parts }],
+    generationConfig: { maxOutputTokens: Math.min(maxTokens, GEM_LIMITS[model] || 65536), ...(schema ? { responseMimeType: 'application/json' } : {}) } };
+  const ctrl = new AbortController(); currentStream = { abort: () => ctrl.abort() };
+  try {
+    let r;
+    for (let attempt = 0; attempt < 4; attempt++) {
+      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body), signal: ctrl.signal });
+      if ((r.status === 429 || r.status === 503) && attempt < 3) { const w = 20 * (attempt + 1); setStatus('write-status', `Gemini đang giới hạn lượt — chờ ${w}s rồi thử lại…`); await sleep(w * 1000); continue; }
+      break;
+    }
+    if (!r.ok) throw new Error(geminiErr(r.status, await r.text()));
+    const reader = r.body.getReader(), dec = new TextDecoder();
+    let buf = '', text = '', usage = null, finish = '';
+    for (;;) {
+      const { value, done } = await reader.read(); if (done) break;
+      buf += dec.decode(value, { stream: true });
+      let i; while ((i = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, i).trim(); buf = buf.slice(i + 1);
+        if (!line.startsWith('data:')) continue;
+        let ev; try { ev = JSON.parse(line.slice(5)); } catch { continue; }
+        const c = ev.candidates?.[0];
+        for (const p of c?.content?.parts || []) if (p.text && !p.thought) { text += p.text; onText && onText(p.text); }
+        if (c?.finishReason) finish = c.finishReason;
+        if (ev.usageMetadata) usage = ev.usageMetadata;
+        if (ev.promptFeedback?.blockReason) throw new Error('Gemini chặn yêu cầu: ' + ev.promptFeedback.blockReason);
+      }
+    }
+    if (usage) { S.usage.tokens += (usage.promptTokenCount || 0) + (usage.candidatesTokenCount || 0) + (usage.thoughtsTokenCount || 0); updateUsage(); save(); }
+    if (finish === 'SAFETY' || finish === 'RECITATION') throw new Error('Gemini dừng vì bộ lọc ' + finish + '.');
+    if (schema) {
+      if (finish === 'MAX_TOKENS') throw new Error('Kết quả bị cắt do quá dài (MAX_TOKENS).');
+      const t = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+      try { return JSON.parse(t); } catch { const m = t.match(/\{[\s\S]*\}/); if (m) return JSON.parse(m[0]); throw new Error('Không đọc được JSON trả về từ Gemini.'); }
+    }
+    return text;
+  } finally { currentStream = null; }
+}
+function updateUsage() { $('#usage').textContent = S.settings.provider === 'gemini' ? `Token: ${S.usage.tokens.toLocaleString()} · Gemini free tier` : `Token: ${S.usage.tokens.toLocaleString()} · ~$${S.usage.cost.toFixed(2)}`; }
+
+/** Gọi AI (streaming). system: string|blocks; content: string|blocks; schema: JSON schema (structured output). bulk: dùng model hàng loạt. */
+async function ask({ system, content, bulk = false, effort = 'high', maxTokens = 32000, schema = null, onText = null }) {
+  if (S.settings.provider === 'gemini') return askGemini({ system, content, bulk, maxTokens, schema, onText });
   const c = await claude();
-  model = model || S.settings.model;
+  const model = bulk ? S.settings.bulkModel : S.settings.model;
   const params = {
     model, max_tokens: maxTokens, system,
     messages: [{ role: 'user', content }],
@@ -123,8 +189,25 @@ function initTabs() {
   });
 }
 const SKEYS = Object.keys(DEFAULT_SETTINGS);
-function fillSettings() { SKEYS.forEach(k => { const el = $('#s-' + k); if (el) el.value = S.settings[k] ?? ''; }); }
-function readSettings() { SKEYS.forEach(k => { const el = $('#s-' + k); if (el) S.settings[k] = el.value.trim(); }); localStorage.setItem('rf_settings', JSON.stringify(S.settings)); }
+function fillSettings() {
+  for (const id of ['geminiModel', 'geminiBulkModel']) { const el = $('#s-' + id), v = S.settings[id]; if (v && ![...el.options].some(o => o.value === v)) el.add(new Option(v, v)); }
+  SKEYS.forEach(k => { const el = $('#s-' + k); if (el) el.value = S.settings[k] ?? ''; });
+  toggleProvider();
+}
+function readSettings() { SKEYS.forEach(k => { const el = $('#s-' + k); if (el) S.settings[k] = el.value.trim(); }); localStorage.setItem('rf_settings', JSON.stringify(S.settings)); updateUsage(); }
+function toggleProvider() { const g = $('#s-provider').value === 'gemini'; $('#box-gemini').style.display = g ? '' : 'none'; $('#box-claude').style.display = g ? 'none' : ''; }
+async function fillGeminiModels() {
+  readSettings(); setStatus('gm-status', 'Đang tải…');
+  try {
+    const ms = await loadGeminiModels();
+    for (const id of ['geminiModel', 'geminiBulkModel']) {
+      const el = $('#s-' + id), cur = S.settings[id];
+      el.innerHTML = '<option value="gemini-flash-latest">gemini-flash-latest (tự động bản Flash mới nhất)</option>' + ms.map(m => `<option value="${esc(m.id)}">${esc(m.label)} — ${esc(m.id)}</option>`).join('');
+      el.value = [...el.options].some(o => o.value === cur) ? cur : 'gemini-flash-latest';
+    }
+    setStatus('gm-status', `✓ ${ms.length} model. Free tier: dùng Flash / Flash-Lite (Pro thường giới hạn rất thấp).`);
+  } catch (e) { setStatus('gm-status', '✗ ' + e.message); }
+}
 const PKEYS = ['topic', 'aspects', 'journal', 'reviewType', 'yearFrom', 'yearTo'];
 function fillProject() { PKEYS.forEach(k => $('#p-' + k).value = S.project[k] ?? ''); $('#q-queries').value = S.queries || ''; }
 function bindProject() {
@@ -345,7 +428,7 @@ async function runScreen() {
       const batch = todo.slice(i, i + 30);
       setStatus('search-status', `AI sàng lọc ${i + 1}–${i + batch.length}/${todo.length}…`);
       const text = batch.map((r, j) => `id: ${j}\nTitle: ${r.title}\nYear: ${r.year} | Venue: ${r.venue} | Type: ${r.type || ''}\nAbstract: ${(r.abstract || '(no abstract)').slice(0, 1500)}`).join('\n\n---\n\n');
-      const out = await ask({ system: sys, content: 'Screen these records:\n\n' + text, model: S.settings.bulkModel, effort: 'low', maxTokens: 16000, schema: SCREEN_SCHEMA });
+      const out = await ask({ system: sys, content: 'Screen these records:\n\n' + text, bulk: true, effort: 'low', maxTokens: 16000, schema: SCREEN_SCHEMA });
       for (const o of out.results) { const r = batch[+o.id]; if (r) Object.assign(r, { score: o.score, decision: o.decision, reason: o.reason }); }
       save(); renderResults();
     }
@@ -437,7 +520,7 @@ async function extractOne(p) {
   if (PDFS.has(p.id)) content.push({ type: 'document', source: { type: 'base64', media_type: 'application/pdf', data: PDFS.get(p.id) }, title: p.fileName || p.title });
   else if (!p.abstract) throw new Error('Không có PDF và không có abstract.');
   content.push({ type: 'text', text: (PDFS.has(p.id) ? 'Extract the record from the attached paper.' : `Only the abstract is available — extract what you can and leave data_points limited to numbers stated in the abstract.\nTitle: ${p.title}\nAuthors: ${(p.authors || []).join(', ')}\nYear: ${p.year}\nJournal: ${p.venue}\nDOI: ${p.doi}\nAbstract: ${p.abstract}`) });
-  const e = await ask({ system: sys, content, model: S.settings.bulkModel, effort: 'medium', maxTokens: 32000, schema: EXTRACT_SCHEMA });
+  const e = await ask({ system: sys, content, bulk: true, effort: 'medium', maxTokens: 32000, schema: EXTRACT_SCHEMA });
   p.ext = e; p.ext.fromPdf = PDFS.has(p.id);
   if (e.title && (!p.title || p.title === p.fileName?.replace(/\.pdf$/i, ''))) p.title = e.title;
   if (!(p.authors || []).length && e.authors.length) p.authors = e.authors;
@@ -457,7 +540,7 @@ async function extractAll(ids = null) {
       done++; setStatus('lib-status', `Đã xử lý ${done} bài…`); save(); renderLibrary();
     }
   };
-  await Promise.all([worker(), worker()]);
+  await Promise.all(S.settings.provider === 'gemini' ? [worker()] : [worker(), worker()]); // free tier: 1 bài/lần
   setStatus('lib-status', `✓ Xong ${done} bài. Kiểm tra số liệu ở tab 4 (đối chiếu cột "Vị trí").`);
 }
 function renderLibrary() {
@@ -674,7 +757,9 @@ function renderSources() {
 /* ---------------- EVENTS ---------------- */
 function bind() {
   $('#btn-save-settings').onclick = () => { readSettings(); setStatus('api-status', '✓ Đã lưu.'); };
-  $('#btn-test-api').onclick = async () => { readSettings(); setStatus('api-status', 'Đang kiểm tra…'); try { const t = await ask({ system: 'Reply with exactly: OK', content: 'ping', effort: 'low', maxTokens: 2000 }); setStatus('api-status', '✓ Kết nối được Claude: ' + t.slice(0, 40)); } catch (e) { setStatus('api-status', '✗ ' + friendlyError(e)); } };
+  $('#btn-test-api').onclick = async () => { readSettings(); setStatus('api-status', 'Đang kiểm tra…'); try { const t = await ask({ system: 'Reply with exactly: OK', content: 'ping', effort: 'low', maxTokens: 2000 }); setStatus('api-status', `✓ Kết nối được ${S.settings.provider === 'gemini' ? 'Gemini' : 'Claude'}: ` + t.slice(0, 40)); } catch (e) { setStatus('api-status', '✗ ' + friendlyError(e)); } };
+  $('#s-provider').onchange = () => { toggleProvider(); readSettings(); };
+  $('#btn-gemini-models').onclick = fillGeminiModels;
   $('#btn-export-project').onclick = () => { const { settings, ...rest } = S; download(slug() + '.reviewforge.json', JSON.stringify(rest, null, 1), 'application/json'); };
   $('#in-project').onchange = async e => { const f = e.target.files[0]; if (!f) return; Object.assign(S, newState(), JSON.parse(await f.text()), { settings: S.settings }); save(); renderAll(); alert('Đã mở dự án. (PDF cần upload lại nếu muốn trích xuất lại.)'); };
   $('#btn-reset').onclick = () => { if (confirm('Xóa toàn bộ dự án hiện tại (không xóa cài đặt)? Hãy tải file dự án trước nếu cần.')) { Object.assign(S, newState()); PDFS.clear(); save(); renderAll(); } };
@@ -739,8 +824,8 @@ function renderAll() {
   fillSettings(); fillProject(); renderKeywords(); renderDeeplinks(); renderResults(); renderLibrary(); renderSteps(); renderSources();
   ['title', 'keywords', 'authors'].forEach(k => $('#e-' + k).value = S.exportMeta[k] || '');
   if (!S.exportMeta.keywords && S.keywords) $('#e-keywords').value = S.exportMeta.keywords = (S.keywords.core_concepts || []).map(c => c.concept).slice(0, 6).join('; ');
-  $('#usage').textContent = `Token: ${S.usage.tokens.toLocaleString()} · ~$${S.usage.cost.toFixed(2)}`;
+  updateUsage();
   if (!S.keywords) $('#kw-out').innerHTML = '';
 }
 load(); initTabs(); bindProject(); bind(); renderAll();
-if (!S.settings.apiKey) setStatus('kw-status', 'Bắt đầu: nhập Claude API key ở tab "0. Cài đặt".');
+if (!(S.settings.provider === 'gemini' ? S.settings.geminiKey : S.settings.apiKey)) setStatus('kw-status', 'Bắt đầu: vào tab "0. Cài đặt", chọn Google Gemini (miễn phí) và dán Gemini API key.');
