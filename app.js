@@ -142,11 +142,25 @@ async function askGemini({ system, content, bulk, maxTokens, schema, onText }) {
     if (finish === 'SAFETY' || finish === 'RECITATION') throw new Error('Gemini dừng vì bộ lọc ' + finish + '.');
     if (schema) {
       if (finish === 'MAX_TOKENS') throw new Error('Kết quả bị cắt do quá dài (MAX_TOKENS).');
-      const t = text.trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
-      try { return JSON.parse(t); } catch { const m = t.match(/\{[\s\S]*\}/); if (m) return JSON.parse(m[0]); throw new Error('Không đọc được JSON trả về từ Gemini.'); }
+      return parseLooseJSON(text, schema);
     }
     return text;
   } finally { currentStream = null; }
+}
+/** Đọc JSON "dễ tính": bỏ ```fences```, dấu phẩy thừa; nếu vẫn hỏng và schema là {results:[...]} thì cứu từng phần tử đọc được. */
+function parseLooseJSON(text, schema) {
+  let t = String(text).trim().replace(/^```(?:json)?\s*/i, '').replace(/```\s*$/, '');
+  const tries = [t, t.replace(/,\s*([\]}])/g, '$1')];
+  const m = t.match(/\{[\s\S]*\}/); if (m) tries.push(m[0], m[0].replace(/,\s*([\]}])/g, '$1'));
+  for (const s of tries) { try { return JSON.parse(s); } catch {} }
+  const keys = schema && schema.properties ? Object.keys(schema.properties) : [];
+  const arrKey = keys.length === 1 && schema.properties[keys[0]].type === 'array' ? keys[0] : null;
+  if (arrKey) {
+    const items = [];
+    for (const o of t.match(/\{[^{}]*\}/g) || []) { try { items.push(JSON.parse(o)); } catch {} }
+    if (items.length) { const res = { [arrKey]: items, _partial: true }; return res; }
+  }
+  const e = new Error('AI trả về JSON bị lỗi định dạng.'); e.badJSON = true; throw e;
 }
 function updateUsage() { $('#usage').textContent = S.settings.provider === 'gemini' ? `Token: ${S.usage.tokens.toLocaleString()} · Gemini free tier` : `Token: ${S.usage.tokens.toLocaleString()} · ~$${S.usage.cost.toFixed(2)}`; }
 
@@ -170,7 +184,7 @@ async function ask({ system, content, bulk = false, effort = 'high', maxTokens =
   if (msg.stop_reason === 'refusal') throw new Error('Claude từ chối yêu cầu này (refusal' + (msg.stop_details?.category ? ': ' + msg.stop_details.category : '') + ').');
   const text = msg.content.filter(b => b.type === 'text').map(b => b.text).join('');
   if (msg.stop_reason === 'max_tokens' && schema) throw new Error('Kết quả bị cắt do quá dài (max_tokens).');
-  if (schema) { try { return JSON.parse(text); } catch { throw new Error('Không đọc được JSON trả về.'); } }
+  if (schema) return parseLooseJSON(text, schema);
   return text;
 }
 const str = { type: 'string' }, int = { type: 'integer' };
@@ -444,17 +458,39 @@ async function runScreen() {
   if (!todo.length) return setStatus('search-status', 'Không còn bài nào chưa sàng lọc.');
   const btn = $('#btn-screen'); btn.disabled = true; stopFlag = false;
   const sys = fill(P.SCREEN_SYSTEM, vars());
-  try {
-    for (let i = 0; i < todo.length && !stopFlag; i += 30) {
-      const batch = todo.slice(i, i + 30);
-      setStatus('search-status', `AI sàng lọc ${i + 1}–${i + batch.length}/${todo.length}…`);
-      const text = batch.map((r, j) => `id: ${j}\nTitle: ${r.title}\nYear: ${r.year} | Venue: ${r.venue} | Type: ${r.type || ''}\nAbstract: ${(r.abstract || '(no abstract)').slice(0, 1500)}`).join('\n\n---\n\n');
-      const out = await ask({ system: sys, content: 'Screen these records:\n\n' + text, bulk: true, effort: 'low', maxTokens: 16000, schema: SCREEN_SCHEMA });
-      for (const o of out.results) { const r = batch[+o.id]; if (r) Object.assign(r, { score: o.score, decision: o.decision, reason: o.reason }); }
-      save(); renderResults();
+  const size = S.settings.provider === 'gemini' ? 15 : 30;
+  // Gửi 1 lô; nếu AI trả JSON hỏng / thiếu bài → thử lại 1 lần rồi chia đôi lô; bài vẫn lỗi để trống (bấm lại sau).
+  async function screenBatch(batch, depth = 0) {
+    const text = batch.map((r, j) => `id: ${j}\nTitle: ${r.title}\nYear: ${r.year} | Venue: ${r.venue} | Type: ${r.type || ''}\nAbstract: ${(r.abstract || '(no abstract)').slice(0, 1500)}`).join('\n\n---\n\n');
+    let out;
+    try {
+      out = await ask({ system: sys, content: 'Screen these records. Keep each "reason" under 20 words and do not use double quotes inside it.\n\n' + text, bulk: true, effort: 'low', maxTokens: 16000, schema: SCREEN_SCHEMA });
+    } catch (e) {
+      if (!(e.badJSON || /MAX_TOKENS|max_tokens/.test(e.message))) throw e;
+      out = { results: [] };
     }
-    setStatus('search-status', '✓ Sàng lọc xong. Kiểm tra lại quyết định của AI — bạn là người quyết định cuối cùng.');
-  } catch (e) { setStatus('search-status', '✗ ' + friendlyError(e)); }
+    const missed = [];
+    const got = new Set();
+    for (const o of out.results || []) { const r = batch[+o.id]; if (r && o.decision) { Object.assign(r, { score: o.score, decision: o.decision, reason: o.reason }); got.add(+o.id); } }
+    batch.forEach((r, j) => { if (!got.has(j)) missed.push(r); });
+    save(); renderResults();
+    if (missed.length && depth < 3 && !stopFlag) {
+      if (missed.length === 1 || depth >= 1) {
+        const h = Math.ceil(missed.length / 2);
+        await screenBatch(missed.slice(0, h), depth + 1);
+        if (missed.length > 1) await screenBatch(missed.slice(h), depth + 1);
+      } else await screenBatch(missed, depth + 1);
+    }
+  }
+  try {
+    for (let i = 0; i < todo.length && !stopFlag; i += size) {
+      const batch = todo.slice(i, i + size);
+      setStatus('search-status', `AI sàng lọc ${i + 1}–${i + batch.length}/${todo.length}…`);
+      await screenBatch(batch);
+    }
+    const left = S.results.filter(r => !r.decision).length;
+    setStatus('search-status', left ? `✓ Sàng lọc xong, còn ${left} bài AI chưa chấm được — bấm "AI sàng lọc" lần nữa để chấm nốt.` : '✓ Sàng lọc xong. Kiểm tra lại quyết định của AI — bạn là người quyết định cuối cùng.');
+  } catch (e) { setStatus('search-status', '✗ ' + friendlyError(e) + ' — bấm "AI sàng lọc" lại để tiếp tục (bài đã chấm được giữ nguyên).'); }
   btn.disabled = false;
 }
 /* Snowballing qua OpenAlex */
