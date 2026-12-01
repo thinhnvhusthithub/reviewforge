@@ -75,12 +75,24 @@ async function loadGeminiModels() {
   ms.forEach(m => GEM_LIMITS[m.name.replace('models/', '')] = m.outputTokenLimit);
   return ms.map(m => ({ id: m.name.replace('models/', ''), label: m.displayName || m.name }));
 }
+async function geminiFallbacks(current) {
+  if (!Object.keys(GEM_LIMITS).length) { try { await loadGeminiModels(); } catch {} }
+  const ids = Object.keys(GEM_LIMITS).filter(id => /flash/i.test(id) && id !== current && !/image|tts|audio|live|thinking/i.test(id));
+  ids.sort((a, b) => (/preview|exp/i.test(a) - /preview|exp/i.test(b)) || b.localeCompare(a)); // ưu tiên bản ổn định, mới hơn
+  return [...new Set(['gemini-flash-lite-latest', ...ids])].filter(id => id !== current).slice(0, 4);
+}
+let toastTimer;
+function toast(msg, ms = 4000) {
+  let el = $('#toast'); if (!el) { el = document.createElement('div'); el.id = 'toast'; document.body.appendChild(el); }
+  el.textContent = msg; el.classList.add('show'); clearTimeout(toastTimer); toastTimer = setTimeout(() => el.classList.remove('show'), ms);
+}
 function geminiErr(status, body) {
   let msg = ''; try { msg = JSON.parse(body).error.message; } catch { msg = String(body).slice(0, 200); }
   if (status === 400 && /API key/i.test(msg)) return 'Gemini API key sai. Lấy lại tại aistudio.google.com/apikey.';
   if (status === 403) return 'Gemini key không có quyền (403): ' + msg;
   if (status === 429) return 'Hết lượt miễn phí của Gemini (429). Đợi vài phút hoặc sang ngày mai, hoặc chọn model Flash-Lite.';
   if (status === 404) return 'Model Gemini không tồn tại (404). Bấm "Tải danh sách model Gemini" ở tab Cài đặt.';
+  if (status === 503) return 'Máy chủ Gemini đang quá tải (503) với mọi model đã thử. Key của bạn vẫn đúng — hãy thử lại sau 5–15 phút.';
   return `Lỗi Gemini ${status}: ${msg}`;
 }
 async function askGemini({ system, content, bulk, maxTokens, schema, onText }) {
@@ -94,13 +106,22 @@ async function askGemini({ system, content, bulk, maxTokens, schema, onText }) {
     generationConfig: { maxOutputTokens: Math.min(maxTokens, GEM_LIMITS[model] || 65536), ...(schema ? { responseMimeType: 'application/json' } : {}) } };
   const ctrl = new AbortController(); currentStream = { abort: () => ctrl.abort() };
   try {
-    let r;
-    for (let attempt = 0; attempt < 4; attempt++) {
-      r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body), signal: ctrl.signal });
-      if ((r.status === 429 || r.status === 503) && attempt < 3) { const w = 20 * (attempt + 1); setStatus('write-status', `Gemini đang giới hạn lượt — chờ ${w}s rồi thử lại…`); await sleep(w * 1000); continue; }
-      break;
+    // 503 (quá tải) → thử lại ngắn rồi chuyển model dự phòng; 429 (hết lượt) → chờ lâu hơn
+    const candidates = [model, ...(await geminiFallbacks(model))];
+    let r, used = model;
+    outer: for (const m of candidates) {
+      used = m;
+      for (let attempt = 0; attempt < 3; attempt++) {
+        r = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${m}:streamGenerateContent?alt=sse`, { method: 'POST', headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key }, body: JSON.stringify(body), signal: ctrl.signal });
+        if (r.ok) break outer;
+        if (r.status === 503 && attempt < 1) { toast(`Gemini (${m}) đang quá tải — thử lại sau 5 giây…`); await sleep(5000); continue; }
+        if (r.status === 503 || r.status === 404) { toast(`${m} không sẵn sàng (${r.status}) — chuyển sang model khác…`); continue outer; }
+        if (r.status === 429 && attempt < 2) { const w = 30 * (attempt + 1); toast(`Hết lượt/phút của Gemini — chờ ${w} giây rồi thử lại…`); await sleep(w * 1000); continue; }
+        break outer;
+      }
     }
     if (!r.ok) throw new Error(geminiErr(r.status, await r.text()));
+    if (used !== model) toast(`Đã dùng model dự phòng: ${used}`, 6000);
     const reader = r.body.getReader(), dec = new TextDecoder();
     let buf = '', text = '', usage = null, finish = '';
     for (;;) {
