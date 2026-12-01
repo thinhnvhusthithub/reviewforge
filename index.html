@@ -1,0 +1,245 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ReviewForge — Trợ lý viết bài báo Review quốc tế</title>
+<link rel="stylesheet" href="styles.css">
+<script src="https://cdn.jsdelivr.net/npm/marked@12/marked.min.js"></script>
+<script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+<header class="top">
+  <div class="brand">ReviewForge <span>Đề tài → Tìm báo → Trích dữ liệu → Bài review hoàn chỉnh</span></div>
+  <div class="usage" id="usage">Token: 0 · ~$0.00</div>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button data-tab="t-settings">0. Cài đặt</button>
+  <button data-tab="t-topic" class="active">1. Đề tài &amp; Từ khóa</button>
+  <button data-tab="t-search">2. Tìm &amp; Sàng lọc báo</button>
+  <button data-tab="t-library">3. Thư viện &amp; Trích xuất</button>
+  <button data-tab="t-data">4. Dữ liệu &amp; Biểu đồ</button>
+  <button data-tab="t-write">5. Viết bài (11 bước)</button>
+  <button data-tab="t-export">6. Xuất bản thảo</button>
+  <button data-tab="t-sources">Nguồn &amp; Công cụ AI</button>
+</nav>
+
+<main>
+<!-- 0. SETTINGS -->
+<section id="t-settings" class="tab">
+  <h2>Cài đặt</h2>
+  <div class="grid2">
+    <label>Claude API key (lưu trong trình duyệt của bạn)
+      <input type="password" id="s-apiKey" placeholder="sk-ant-...">
+    </label>
+    <label>Model viết bài
+      <select id="s-model">
+        <option value="claude-opus-5-5">Claude Opus 5.5 (khuyến nghị — $4/$20 mỗi 1M token)</option>
+        <option value="claude-fable-5-2">Claude Fable 5.2 (mạnh nhất — $8/$40)</option>
+        <option value="claude-sonnet-5-5">Claude Sonnet 5.5 ($2/$10)</option>
+        <option value="claude-haiku-5-5">Claude Haiku 5.5 ($0.10/$0.50)</option>
+      </select>
+    </label>
+    <label>Model cho việc hàng loạt (sàng lọc, trích xuất PDF)
+      <select id="s-bulkModel">
+        <option value="claude-opus-5-5">Claude Opus 5.5</option>
+        <option value="claude-sonnet-5-5">Claude Sonnet 5.5 (rẻ hơn ~2 lần)</option>
+        <option value="claude-haiku-5-5">Claude Haiku 5.5 (rẻ nhất)</option>
+      </select>
+    </label>
+    <label>Ngôn ngữ bài báo
+      <select id="s-lang">
+        <option>English</option><option>Vietnamese</option>
+      </select>
+    </label>
+    <label>Kiểu trích dẫn khi xuất
+      <select id="s-citeStyle">
+        <option value="IEEE">IEEE / số [1]</option>
+        <option value="Vancouver">Vancouver</option>
+        <option value="APA">APA 7 (Tác giả, Năm)</option>
+      </select>
+    </label>
+    <label>Email (cho OpenAlex / Crossref / Unpaywall "polite pool")
+      <input type="email" id="s-email" placeholder="ban@hust.edu.vn">
+    </label>
+    <label>OpenAlex API key (tùy chọn, miễn phí)
+      <input type="password" id="s-openalexKey">
+    </label>
+    <label>Semantic Scholar API key (tùy chọn, giảm lỗi 429)
+      <input type="password" id="s-s2Key">
+    </label>
+    <label>CORE API key (tùy chọn, core.ac.uk)
+      <input type="password" id="s-coreKey">
+    </label>
+  </div>
+  <p class="note">API key chỉ lưu trong <b>localStorage</b> của trình duyệt máy bạn và gửi thẳng tới api.anthropic.com. Không dùng máy công cộng. Lấy key tại <a href="https://console.anthropic.com" target="_blank">console.anthropic.com</a>.</p>
+  <div class="row">
+    <button id="btn-save-settings" class="primary">Lưu cài đặt</button>
+    <button id="btn-test-api">Kiểm tra kết nối Claude</button>
+    <span id="api-status"></span>
+  </div>
+  <h3>Dự án</h3>
+  <div class="row">
+    <button id="btn-export-project">Tải file dự án (.json)</button>
+    <label class="filebtn">Mở file dự án<input type="file" id="in-project" accept=".json" hidden></label>
+    <button id="btn-reset" class="danger">Xóa dự án hiện tại</button>
+  </div>
+</section>
+
+<!-- 1. TOPIC -->
+<section id="t-topic" class="tab active">
+  <h2>Bước 1 — Đề tài &amp; chiến lược tìm kiếm</h2>
+  <div class="grid2">
+    <label class="span2">Tên đề tài / chủ đề review
+      <textarea id="p-topic" rows="2" placeholder="VD: Tiến bộ trong vật liệu nano cho điện cực trong suốt của thiết bị quang điện hữu cơ (OPV)"></textarea>
+    </label>
+    <label class="span2">Các khía cạnh cần phân tích (mỗi dòng 1 ý — để trống thì AI đề xuất)
+      <textarea id="p-aspects" rows="3" placeholder="vật liệu mới&#10;phương pháp chế tạo&#10;Figure of Merit (FoM)&#10;độ ổn định"></textarea>
+    </label>
+    <label>Tạp chí mục tiêu (tùy chọn)
+      <input id="p-journal" placeholder="VD: Nano Energy, Advanced Materials, Materials Today...">
+    </label>
+    <label>Loại bài review
+      <select id="p-reviewType">
+        <option value="narrative/critical review">Narrative / critical review</option>
+        <option value="systematic review (PRISMA 2020)">Systematic review (PRISMA 2020)</option>
+        <option value="mini-review">Mini-review</option>
+        <option value="scoping review">Scoping review</option>
+      </select>
+    </label>
+    <label>Từ năm
+      <input id="p-yearFrom" type="number" value="2019">
+    </label>
+    <label>Đến năm
+      <input id="p-yearTo" type="number" value="2026">
+    </label>
+  </div>
+  <div class="row">
+    <button id="btn-keywords" class="primary">AI phân tích đề tài &amp; tạo truy vấn</button>
+    <span class="status" id="kw-status"></span>
+  </div>
+  <div id="kw-out"></div>
+</section>
+
+<!-- 2. SEARCH -->
+<section id="t-search" class="tab">
+  <h2>Bước 2 — Tìm bài báo (miễn phí, qua API mở) &amp; nhập từ CSDL trả phí</h2>
+  <div class="grid2">
+    <label class="span2">Truy vấn (mỗi dòng 1 truy vấn, tiếng Anh, ngắn gọn)
+      <textarea id="q-queries" rows="4" placeholder="transparent electrode organic photovoltaic silver nanowire&#10;graphene transparent conductive electrode OPV"></textarea>
+    </label>
+    <div class="span2 checks">
+      Nguồn:
+      <label><input type="checkbox" class="src" value="openalex" checked> OpenAlex</label>
+      <label><input type="checkbox" class="src" value="s2" checked> Semantic Scholar</label>
+      <label><input type="checkbox" class="src" value="crossref" checked> Crossref</label>
+      <label><input type="checkbox" class="src" value="europepmc"> Europe PMC</label>
+      <label><input type="checkbox" class="src" value="arxiv"> arXiv</label>
+      <label><input type="checkbox" class="src" value="core"> CORE (cần key)</label>
+      <label><input type="checkbox" id="q-reviewOnly"> Chỉ bài review</label>
+      <label>Số kết quả/truy vấn/nguồn <input type="number" id="q-per" value="40" style="width:70px"></label>
+    </div>
+  </div>
+  <div class="row">
+    <button id="btn-search" class="primary">Tìm kiếm</button>
+    <label class="filebtn">Nhập từ Scopus / WoS / Zotero (.ris .bib .csv .xlsx .txt)<input type="file" id="in-import" multiple hidden accept=".ris,.bib,.csv,.xlsx,.xls,.txt,.nbib"></label>
+    <button id="btn-screen">AI sàng lọc (chấm điểm liên quan)</button>
+    <button id="btn-snowball">Mở rộng trích dẫn (snowball) bài đã chọn</button>
+    <button id="btn-oa">Tìm PDF mở (Unpaywall)</button>
+    <button id="btn-to-library" class="primary">Đưa bài đã chọn vào Thư viện →</button>
+    <span class="status" id="search-status"></span>
+  </div>
+  <div id="deeplinks" class="deeplinks"></div>
+  <div class="row filters">
+    <input id="f-text" placeholder="Lọc theo chữ...">
+    <select id="f-decision"><option value="">Tất cả</option><option value="include">AI: include</option><option value="maybe">AI: maybe</option><option value="exclude">AI: exclude</option><option value="sel">Đã chọn</option></select>
+    <button id="btn-sel-include">Chọn tất cả "include"</button>
+    <button id="btn-sel-none">Bỏ chọn hết</button>
+    <span id="prisma" class="muted"></span>
+  </div>
+  <div class="tablewrap"><table id="results"></table></div>
+</section>
+
+<!-- 3. LIBRARY -->
+<section id="t-library" class="tab">
+  <h2>Bước 3 — Thư viện bài gốc &amp; trích xuất dữ liệu</h2>
+  <p class="note">Upload PDF bài báo (tải từ ScienceDirect, IEEE, Springer, MDPI… qua thư viện trường hoặc bản Open Access). Claude đọc toàn văn PDF — cả bảng và hình — và trích ra: phương pháp, kết quả chính, hạn chế, và <b>các số liệu thực nghiệm</b> (vật liệu → thuộc tính = giá trị + đơn vị + điều kiện + vị trí Table/Fig) để kiểm tra lại.</p>
+  <div class="row">
+    <label class="filebtn primary">Upload PDF (nhiều file)<input type="file" id="in-pdf" multiple accept="application/pdf" hidden></label>
+    <button id="btn-extract-all" class="primary">Trích xuất tất cả bài chưa xử lý</button>
+    <button id="btn-add-manual">+ Thêm bài thủ công</button>
+    <span class="status" id="lib-status"></span>
+  </div>
+  <div id="library"></div>
+</section>
+
+<!-- 4. DATA -->
+<section id="t-data" class="tab">
+  <h2>Bước 4 — Bảng dữ liệu thực nghiệm tổng hợp &amp; biểu đồ</h2>
+  <div class="row">
+    <label class="filebtn">Thêm dữ liệu của bạn (.csv/.xlsx: cột entity, property, value, unit, conditions, source)<input type="file" id="in-userdata" accept=".csv,.xlsx,.xls" hidden></label>
+    <button id="btn-data-csv">Tải bảng (CSV)</button>
+    <button id="btn-data-xlsx">Tải bảng (Excel)</button>
+    <input id="d-filter" placeholder="Lọc (vd: sheet resistance)">
+  </div>
+  <h3>Biểu đồ so sánh (scatter)</h3>
+  <div class="row">
+    <label>Trục X <select id="d-x"></select></label>
+    <label>Trục Y <select id="d-y"></select></label>
+    <label><input type="checkbox" id="d-logx"> log X</label>
+    <label><input type="checkbox" id="d-logy"> log Y</label>
+    <button id="btn-plot" class="primary">Vẽ</button>
+    <button id="btn-plot-svg">Tải SVG</button>
+  </div>
+  <div id="plot"></div>
+  <h3>Bảng pivot (thực thể × thuộc tính)</h3>
+  <div class="tablewrap"><table id="pivot"></table></div>
+  <h3>Tất cả điểm dữ liệu</h3>
+  <div class="tablewrap"><table id="datatable"></table></div>
+</section>
+
+<!-- 5. WRITE -->
+<section id="t-write" class="tab">
+  <h2>Bước 5 — Viết bài theo quy trình 4 giai đoạn / 11 prompt</h2>
+  <p class="note">Mọi phần chỉ được trích dẫn bài trong Thư viện dưới dạng <code>[P3]</code>; số liệu phải đến từ bảng dữ liệu. Chỗ thiếu bằng chứng sẽ được đánh dấu <code>[CITATION NEEDED]</code>. Bạn có thể sửa prompt và sửa kết quả trước khi chạy bước tiếp theo.</p>
+  <div class="row">
+    <button id="btn-run-all" class="primary">Chạy tuần tự tất cả bước còn trống</button>
+    <button id="btn-stop">Dừng</button>
+    <span class="status" id="write-status"></span>
+  </div>
+  <div id="steps"></div>
+</section>
+
+<!-- 6. EXPORT -->
+<section id="t-export" class="tab">
+  <h2>Bước 6 — Ghép &amp; xuất bản thảo</h2>
+  <div class="grid2">
+    <label class="span2">Tiêu đề bài báo <input id="e-title"></label>
+    <label class="span2">Keywords <input id="e-keywords"></label>
+    <label class="span2">Tác giả &amp; đơn vị <input id="e-authors" placeholder="Nguyen Van A¹, ... ¹Hanoi University of Science and Technology"></label>
+  </div>
+  <div class="row">
+    <button id="btn-assemble" class="primary">Ghép bản thảo</button>
+    <button id="btn-check">Kiểm tra trích dẫn &amp; số liệu</button>
+    <button id="btn-dl-md">Tải .md</button>
+    <button id="btn-dl-doc">Tải Word (.doc)</button>
+    <button id="btn-dl-bib">Tải BibTeX</button>
+    <button id="btn-dl-ris">Tải RIS (Zotero/EndNote)</button>
+  </div>
+  <div id="check-out"></div>
+  <div id="manuscript" class="paper"></div>
+</section>
+
+<!-- SOURCES -->
+<section id="t-sources" class="tab">
+  <h2>Nguồn tìm bài báo, công cụ AI &amp; dự án GitHub (cập nhật 12/2026)</h2>
+  <div id="sources"></div>
+</section>
+</main>
+
+<script src="sources.js"></script>
+<script src="prompts.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
